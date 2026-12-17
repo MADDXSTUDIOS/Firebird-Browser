@@ -4,7 +4,7 @@
 local ui = require("ui")
 local html = require("fbhtml")
 
-local VERSION = "0.3.0"
+local VERSION = "0.3.1"
 local UA = "Firebird/" .. VERSION .. " (Phoenix OS; CC:Tweaked)"
 local HOME = "http://frogfind.com/" -- the start page (Firebird's own is firebird:home)
 local SEARCH = "https://lite.duckduckgo.com/lite/?q="
@@ -38,7 +38,7 @@ local editing          -- the form field being typed into (its number), or nil
 local editPos          -- where its cursor is on screen
 
 local addr, pageBox, backBtn, fwdBtn, reloadBtn, menuBtn
-local submit, useField, historyPage, bookmarksPage, suggestBox, strip
+local submit, useField, historyPage, bookmarksPage, suggestBox, strip, tabBtn, tabMenu
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -665,6 +665,21 @@ local function closeTab(i)
     end
 end
 
+tabMenu = function()
+    saveTab()
+    local items = {}
+    for i, tb in ipairs(tabs) do
+        local label = (i == cur and page and page.title) or tb.title or "New tab"
+        items[#items + 1] = { (i == cur and "\7 " or "  ") .. ui.fit(label, 22), function()
+            if i ~= cur then showTab(i) end
+        end }
+    end
+    items[#items + 1] = { "-" }
+    items[#items + 1] = { "+ New tab", function() newTab() end }
+    items[#items + 1] = { "\215 Close this tab", function() closeTab(cur) end }
+    ui.contextMenu(t, W - 27, 2, items)
+end
+
 strip = { x = 1, y = 2, h = 1 }
 function strip:hit(_, y) return y == 2 and #tabs > 1 end
 function strip:draw(tt)
@@ -812,8 +827,11 @@ layout = function()
     fwdBtn = tool(4, "\16", forward)
     reloadBtn = tool(7, "@", reload)
     menuBtn = tool(W - 2, "=", menu)
+    -- tabs: how many are open; tap for the list, a new tab or closing this one
+    tabBtn = form:add(ui.button({ x = W - 5, y = 1, w = 3, text = tostring(#tabs), bg = colors.lightGray,
+        fg = colors.black, focusable = false, onClick = function() tabMenu() end }))
     local old = addr and addr.value
-    addr = form:add(ui.input({ x = 11, y = 1, w = W - 14, bg = FIELD, fg = colors.black,
+    addr = form:add(ui.input({ x = 11, y = 1, w = W - 17, bg = FIELD, fg = colors.black,
         placeholder = "Search or type an address" }))
     if old then addr:set(old) end
     addr.onEnter = function(self)
@@ -869,6 +887,7 @@ local function updateButtons()
     backBtn.fg = at > 1 and colors.white or colors.lightGray
     fwdBtn.fg = at < #hist and colors.white or colors.lightGray
     reloadBtn.text = loading and "\215" or "@"
+    if tabBtn then tabBtn.text = #tabs > 9 and "9+" or tostring(#tabs) end
 end
 
 local function onEvent(ev, a, b, c, d)

@@ -217,9 +217,13 @@ def main():
     e.run(2)
     check("FrogFind!" in text(e), "Menu > Home goes to FrogFind")
 
-    # tabs
-    e.click(e.w - 1, 2, settle=0.3)
+    # tabs: the tab button (the count, by the menu) has New tab
+    rows = e.screen()
+    check(rows[1][e.w - 5:e.w - 2].strip() == "1", "the toolbar shows how many tabs are open")
+    e.click(e.w - 4, 2, settle=0.3)
     pos = e.find("New tab")
+    check(pos and "Close this tab" in text(e), "tapping it offers New tab and Close")
+    shot(e, "15b_tab_menu")
     e.click(pos[0] + 2, pos[1], settle=0.3)
     e.run(3)
     rows = e.screen()
