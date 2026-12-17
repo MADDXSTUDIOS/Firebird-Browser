@@ -4,9 +4,9 @@
 local ui = require("ui")
 local html = require("fbhtml")
 
-local VERSION = "0.2.0"
+local VERSION = "0.3.0"
 local UA = "Firebird/" .. VERSION .. " (Phoenix OS; CC:Tweaked)"
-local HOME = "firebird:home"
+local HOME = "http://frogfind.com/" -- the start page (Firebird's own is firebird:home)
 local SEARCH = "https://lite.duckduckgo.com/lite/?q="
 
 local t = term.current()
@@ -23,6 +23,7 @@ local visited = {}
 local loading          -- { url =, id =, phase =, progress = }
 local work             -- the coroutine reading or laying out a page
 local status = ""
+local tabs, cur = { {} }, 1 -- tabs: each keeps its own page, history and place
 local useStyles = true -- Menu > Page styles
 local cssCache = {}    -- style sheets already downloaded, by address
 -- the screen's colours, so a site's colours can be matched to the nearest
@@ -37,9 +38,39 @@ local editing          -- the form field being typed into (its number), or nil
 local editPos          -- where its cursor is on screen
 
 local addr, pageBox, backBtn, fwdBtn, reloadBtn, menuBtn
-local submit, useField
+local submit, useField, historyPage, bookmarksPage, suggestBox, strip
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+
+------------------------------------------------------------------ history and bookmarks
+-- Kept per user, in their own home folder (a guest's goes when they sign out).
+local DATA = (phoenix and phoenix.user and phoenix.user()) and ("/usr/" .. phoenix.user() .. "/.firebird") or "/.firebird"
+local MAX_HISTORY = 100
+local function loadList(name)
+    local f = fs.open(DATA .. "/" .. name, "r")
+    if not f then return {} end
+    local data = textutils.unserialize(f.readAll() or "")
+    f.close()
+    return type(data) == "table" and data or {}
+end
+local function saveList(name, list)
+    if not fs.isDir(DATA) then fs.makeDir(DATA) end
+    local f = fs.open(DATA .. "/" .. name, "w")
+    if f then f.write(textutils.serialize(list)) f.close() end
+end
+local history = loadList("history")
+local bookmarks = loadList("bookmarks")
+
+local function remember(url, title)
+    if url:match("^firebird:") then return end
+    for i = #history, 1, -1 do if history[i].url == url then table.remove(history, i) end end
+    table.insert(history, 1, { url = url, title = title, time = os.epoch("utc") })
+    while #history > MAX_HISTORY do table.remove(history) end
+    saveList("history", history)
+end
+local function bookmarked(url)
+    for i, b in ipairs(bookmarks) do if b.url == url then return i end end
+end
 
 local function host(url)
     return url:match("^%a[%w+.-]*://([^/?#]+)") or url
@@ -66,7 +97,8 @@ local function unwrap(url)
     return u and urlDecode(u) or url
 end
 
-local function pageHeight() return math.max(1, H - 2) end
+local function stripH() return #tabs > 1 and 1 or 0 end
+local function pageHeight() return math.max(1, H - 2 - stripH()) end
 local function maxTop() return math.max(1, (page and #page.lines or 0) - pageHeight() + 1) end
 local function scrollTo(n) top = math.max(1, math.min(maxTop(), n)) end
 
@@ -91,6 +123,46 @@ so some sites won't work. Websites made inside Minecraft are coming.</p>
 
 local function esc(s)
     return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function day(ms)
+    return os.date("%Y-%m-%d", math.floor(ms / 1000))
+end
+historyPage = function()
+    local out = { "<title>History</title><h1>History</h1>" }
+    if #history == 0 then
+        out[#out + 1] = "<p>Nothing yet. Pages you visit show up here.</p>"
+    else
+        local now = os.epoch("utc")
+        local today, yesterday = day(now), day(now - 86400000)
+        local group
+        for _, h in ipairs(history) do
+            local d = day(h.time or 0)
+            local g = d == today and "Today" or d == yesterday and "Yesterday" or "Earlier"
+            if g ~= group then
+                if group then out[#out + 1] = "</ul>" end
+                out[#out + 1] = "<h3>" .. g .. "</h3><ul>"
+                group = g
+            end
+            out[#out + 1] = ('<li><a href="%s">%s</a>'):format(esc(h.url), esc(h.title and h.title ~= "" and h.title or h.url))
+        end
+        out[#out + 1] = '</ul><hr><p><a href="firebird:clear-history">Clear history</a></p>'
+    end
+    return table.concat(out, "\n")
+end
+bookmarksPage = function()
+    local out = { "<title>Bookmarks</title><h1>Bookmarks</h1>" }
+    if #bookmarks == 0 then
+        out[#out + 1] = "<p>No bookmarks yet. On a page you like, open the menu and choose Bookmark this page.</p>"
+    else
+        out[#out + 1] = "<ul>"
+        for i, b in ipairs(bookmarks) do
+            out[#out + 1] = ('<li><a href="%s">%s</a> &nbsp; <a href="firebird:unbookmark?%d">[remove]</a>')
+                :format(esc(b.url), esc(b.title and b.title ~= "" and b.title or b.url), i)
+        end
+        out[#out + 1] = "</ul>"
+    end
+    return table.concat(out, "\n")
 end
 
 local function errorPage(url, why, hint)
@@ -130,6 +202,8 @@ local function finish(p, url, keepTop)
     editing, editPos = nil, nil
     page.url = url
     visited[url] = true
+    page.error = page.title == "Can't open this page"
+    if not url:match("^firebird:") and not page.error then remember(url, page.title) end
     if hist[at] then hist[at].url = url end
     local frag = url:match("#(.+)$")
     if keepTop then scrollTo(keepTop)
@@ -138,6 +212,7 @@ local function finish(p, url, keepTop)
     if not url:match("^firebird:") then addr:set(url) else addr:set("") end
     local tt = page.title or ""
     phoenix.window.setTitle((tt ~= "" and tt ~= "Firebird") and (tt .. " - Firebird") or "Firebird")
+    tabs[cur].title = tt ~= "" and tt or host(url)
     status = url:match("^firebird:") and "" or host(url)
     loading, work = nil, nil
     form:setFocus(pageBox)
@@ -270,7 +345,21 @@ local function go(url, o)
     work = nil
     if page and page.refreshTimer then os.cancelTimer(page.refreshTimer) end
     addr:set(url:match("^firebird:") and "" or url)
-    local name = url:match("^firebird:(%w+)")
+    local name = url:match("^firebird:([%w%-]+)")
+    if name == "clear-history" then
+        history = {}
+        saveList("history", history)
+        url, name = "firebird:history", "history"
+    elseif name == "unbookmark" then
+        local i = tonumber(url:match("%?(%d+)") or "")
+        if i and bookmarks[i] then table.remove(bookmarks, i) saveList("bookmarks", bookmarks) end
+        url, name = "firebird:bookmarks", "bookmarks"
+    end
+    if name == "history" or name == "bookmarks" then
+        loading = { url = url, top = o.top }
+        build(name == "history" and historyPage() or bookmarksPage(), url, { top = o.top })
+        return
+    end
     if name then
         loading = { url = url, top = o.top }
         build(PAGES[name] or errorPage(url, "There's no Firebird page called " .. name .. "."), url, { top = o.top })
@@ -521,9 +610,151 @@ pageBox = {
     end,
 }
 
+------------------------------------------------------------------ tabs
+-- Only the tab on screen loads: one left loading picks up again when you go back to it.
+local layout
+local function saveTab()
+    local tb = tabs[cur]
+    tb.page, tb.top, tb.hist, tb.at, tb.status = page, top, hist, at, status
+    tb.addr = addr and addr.value
+    tb.resume = loading and loading.phase == "download" and { url = loading.url, post = loading.post } or nil
+end
+local function showTab(i)
+    cur = i
+    local tb = tabs[i]
+    page, top, hist, at, status = tb.page, tb.top or 1, tb.hist or {}, tb.at or 0, tb.status or ""
+    tabs[i].hist = hist
+    loading, work, press, editing, editPos = nil, nil, nil, nil, nil
+    if addr then addr:set(tb.addr or "") end
+    local tt = page and page.title or ""
+    phoenix.window.setTitle((tt ~= "" and tt ~= "Firebird") and (tt .. " - Firebird") or "Firebird")
+    form:setFocus(pageBox)
+    if tb.resume then
+        local r = tb.resume
+        tb.resume = nil
+        go(r.url, { history = true, post = r.post })
+    end
+end
+local function newTab(url)
+    saveTab()
+    tabs[#tabs + 1] = { hist = {}, at = 0, title = "New tab" }
+    layout()
+    showTab(#tabs)
+    hist, at = tabs[cur].hist, 0
+    page = nil
+    go(url or HOME)
+end
+local function closeTab(i)
+    if #tabs == 1 then
+        -- the last tab: start it again
+        tabs[1] = { hist = {}, at = 0 }
+        showTab(1)
+        page = nil
+        go(HOME)
+        return
+    end
+    if i == cur then
+        table.remove(tabs, i)
+        layout()
+        showTab(math.min(i, #tabs))
+    else
+        saveTab()
+        table.remove(tabs, i)
+        if i < cur then cur = cur - 1 end
+        layout()
+    end
+end
+
+strip = { x = 1, y = 2, h = 1 }
+function strip:hit(_, y) return y == 2 and #tabs > 1 end
+function strip:draw(tt)
+    tt.setCursorPos(1, 2)
+    tt.setBackgroundColour(colors.gray)
+    tt.write((" "):rep(W))
+    self.spots = {}
+    local room = W - 4
+    local tw = math.max(6, math.min(16, math.floor(room / #tabs)))
+    local x = 1
+    for i, tb in ipairs(tabs) do
+        if x + tw - 1 > room then break end
+        local on = i == cur
+        local label = (on and page and page.title) or tb.title or "New tab"
+        if on and loading then label = "Loading..." end
+        local text = " " .. ui.fit(label, tw - 3) .. (on and "\215" or " ")
+        tt.setCursorPos(x, 2)
+        tt.setBackgroundColour(on and colors.white or colors.lightGray)
+        tt.setTextColour(on and colors.black or colors.gray)
+        tt.write(text .. (" "):rep(tw - 1 - #text))
+        self.spots[#self.spots + 1] = { x1 = x, x2 = x + tw - 2, i = i, close = on and x + #text - 1 or nil }
+        x = x + tw
+    end
+    tt.setCursorPos(W - 2, 2)
+    tt.setBackgroundColour(colors.gray)
+    tt.setTextColour(colors.white)
+    tt.write(" + ")
+end
+function strip:click(_, x)
+    if x >= W - 2 then newTab() return end
+    for _, sp in ipairs(self.spots or {}) do
+        if x >= sp.x1 and x <= sp.x2 then
+            if sp.close and x == sp.close then closeTab(sp.i)
+            elseif sp.i ~= cur then saveTab() showTab(sp.i) end
+            return
+        end
+    end
+end
+
+------------------------------------------------------------------ suggestions
+-- While typing in the address bar: bookmarks and pages you've been to that match.
+local function suggestions()
+    if not addr or form.focus ~= addr then return {} end
+    local q = trim(addr.value or ""):lower()
+    if q == "" or (page and q == (page.url or ""):lower()) then return {} end
+    local out, seen = {}, {}
+    local function try(list, star)
+        for _, h in ipairs(list) do
+            if #out >= 5 then return end
+            if not seen[h.url] and (h.url:lower():find(q, 1, true) or (h.title or ""):lower():find(q, 1, true)) then
+                seen[h.url] = true
+                out[#out + 1] = { url = h.url, title = h.title, star = star }
+            end
+        end
+    end
+    try(bookmarks, true)
+    try(history, false)
+    return out
+end
+
+suggestBox = { x = 11, y = 2, w = 1, h = 0 }
+function suggestBox:hit(x, y)
+    return self.h > 0 and x >= self.x and x < self.x + self.w and y >= self.y and y < self.y + self.h
+end
+function suggestBox:draw(tt)
+    self.items = suggestions()
+    self.h = #self.items
+    self.w = W - 13
+    self.x = 11
+    for i, it in ipairs(self.items) do
+        tt.setCursorPos(self.x, self.y + i - 1)
+        tt.setBackgroundColour(colors.lightGray)
+        tt.setTextColour(it.star and colors.orange or colors.gray)
+        tt.write(it.star and "\4 " or "  ")
+        tt.setTextColour(colors.black)
+        local label = (it.title and it.title ~= "") and it.title or it.url
+        tt.write(ui.fit(label, self.w - 2))
+    end
+end
+function suggestBox:click(_, _, y)
+    local it = self.items and self.items[y - self.y + 1]
+    if it then form:setFocus(pageBox) go(it.url) end
+end
+
 ------------------------------------------------------------------ layout
 local function menu()
     local items = {
+        { "New tab", function() newTab() end },
+        { "Close tab", function() closeTab(cur) end },
+        { "-" },
         { "Home", function() go(HOME) end },
         { "Reload", reload },
         { useStyles and "Simple view" or "Styled view", function()
@@ -535,18 +766,33 @@ local function menu()
                     sheets = useStyles and nil or {} })
             end
         end },
+        { "-" },
+        { "Bookmarks", function() go("firebird:bookmarks") end },
+        { "History", function() go("firebird:history") end },
+        { "-" },
         { "About Firebird", function()
             ui.message(t, "About Firebird", "Firebird " .. VERSION .. "\nA web browser for Phoenix OS.\n\n\169 Phoenix Software")
         end },
     }
+    if page and page.url and not page.url:match("^firebird:") and not page.error then
+        local i = bookmarked(page.url)
+        table.insert(items, 7, i and { "Remove bookmark", function()
+            table.remove(bookmarks, bookmarked(page.url)) saveList("bookmarks", bookmarks)
+            status = "Bookmark removed"
+        end } or { "\4 Bookmark this page", function()
+            table.insert(bookmarks, 1, { url = page.url, title = page.title })
+            saveList("bookmarks", bookmarks)
+            status = "Bookmarked"
+        end })
+    end
     local wasLoading = loading and loading.phase == "download" and loading.url
-    ui.contextMenu(t, W - 17, 2, items)
+    ui.contextMenu(t, W - 21, 2, items)
     -- the menu took the events while it was open: pick up where loading left off
     if work then os.queueEvent("firebird_work")
     elseif wasLoading and loading and loading.url == wasLoading then go(wasLoading, { history = true }) end
 end
 
-local function layout()
+layout = function()
     W, H = t.getSize()
     form:clear()
     -- toolbar
@@ -574,8 +820,11 @@ local function layout()
         local url = toUrl(self.value)
         if url then go(url) end
     end
-    pageBox.w, pageBox.h = W, pageHeight()
+    addr.onChange = function() suggestBox.pick = nil end
+    pageBox.y, pageBox.w, pageBox.h = 2 + stripH(), W, pageHeight()
     form:add(pageBox)
+    if #tabs > 1 then form:add(strip) end
+    form:add(suggestBox)
     -- status bar
     form:add({
         x = 1, y = H, w = W, h = 1, hit = function() return false end,
@@ -681,6 +930,8 @@ end
 form.onShortcut = function(k)
     if k == keys.l then form:setFocus(addr) addr:selectAll() return true end
     if k == keys.r then reload() return true end
+    if k == keys.t then newTab() return true end
+    if k == keys.w then closeTab(cur) return true end
     return false
 end
 
