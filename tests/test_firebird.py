@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""End-to-end test of Firebird inside Phoenix OS, in Phoenix's emulator.
+
+    CC_LUA=/path/to/CC-Tweaked/.../data/computercraft/lua PHOENIX=/path/to/phoenix-os \\
+        python3 tests/test_firebird.py [shots_dir]
+
+Websites are served from tests/pages: https://test.firebird/<file> and a couple of
+real pages saved from the web (see URLS below).
+"""
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+PHOENIX = os.environ.get("PHOENIX", os.path.join(os.path.dirname(REPO), "phoenix-os"))
+sys.path.insert(0, os.path.join(PHOENIX, "tools", "emu"))
+import test_phoenix as tp  # noqa: E402  (Phoenix's own test helpers)
+from emu import Emu  # noqa: E402
+
+PAGES = os.path.join(HERE, "pages")
+URLS = {
+    "https://pypi.org/project/requests/": "pypi-requests.html",
+    "https://github.com/MADDXSTUDIOS/phoenix-os": "github-phoenix.html",
+}
+fetched = []
+
+
+def http_map(url):
+    fetched.append(url)
+    if url in URLS:
+        return os.path.join(PAGES, URLS[url])
+    pre = "https://test.firebird/"
+    if url.startswith(pre):
+        p = os.path.join(PAGES, url[len(pre):].split("#")[0].split("?")[0] or "test.html")
+        return p if os.path.isfile(p) else None
+    return None
+
+
+check, text, shot = tp.check, tp.text, tp.shot
+
+
+def address(e, url):
+    """Tap the address bar, type, press Enter."""
+    e.click(20, 2)
+    e.type(url)
+    e.key("enter", settle=0.5)
+    e.run(3)
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="firebird-emu-")
+    root = os.path.join(tmp, "computer")
+    tp.install(root)
+    app = os.path.join(root, "opt", "firebird")
+    os.makedirs(app)
+    for f in ("main.lua", "fbhtml.lua", "app.cfg"):
+        shutil.copy2(os.path.join(REPO, f), app)
+    tp.GROUPED["Firebird"] = "Programs"
+
+    e = Emu(tp.LUA, root, http_map=http_map, http_delay=0.3)
+    e.boot()
+    e.run(2)
+    e.type("aaron"); e.key("enter"); e.type("pw"); e.key("enter"); e.type("pw"); e.key("enter", settle=1)
+    e.run(3)
+    check(tp.desktop(e), "Phoenix desktop")
+
+    tp.menu(e, "Firebird")
+    e.run(2)
+    t = text(e)
+    check("Search or type an address" in t and "Try these" in t, "Firebird opens on its home page")
+    shot(e, "01_home")
+
+    address(e, "test.firebird/test.html")
+    t = text(e)
+    check("Welcome to Guest City" in t, "a typed address opens the page")
+    check("Hidden menu" not in t and "alert" not in t and "font-family" not in t,
+          "hidden parts, scripts and styles aren't shown")
+    check("caf\xe9" in t or "caf#" in t, "accented letters come through")
+    check("Firebird test page - Firebird" in t, "the window is named after the page")
+    shot(e, "02_page")
+
+    # scroll down by dragging (touch)
+    e.drag(20, 14, 20, 4)
+    e.run(0.5)
+    check("Welcome to Guest City" not in text(e), "dragging the page scrolls it")
+    shot(e, "03_scrolled")
+    e.drag(20, 4, 20, 18)
+    e.drag(20, 4, 20, 18)
+
+    # follow a link
+    pos = e.find("link to another page")
+    check(pos, "the link is on screen")
+    e.click(pos[0] + 2, pos[1], settle=0.3)
+    e.run(3)
+    check("You followed the link" in text(e), "tapping a link opens it")
+    check("test.firebird/second.html" in text(e), "the address bar shows where we are")
+    shot(e, "04_followed")
+
+    # back
+    e.click(2, 2, settle=0.3)
+    e.run(3)
+    check("Welcome to Guest City" in text(e), "Back goes back")
+
+    # an anchor on the same page
+    pos = e.find("anchor link")
+    e.click(pos[0] + 2, pos[1], settle=0.3)
+    e.run(1)
+    check("House rules" in text(e) and "Welcome to Guest City" not in text(e), "an anchor link jumps down the page")
+    shot(e, "05_anchor")
+
+    # a site that isn't there
+    address(e, "nowhere.example")
+    check("Can't open this page" in text(e), "a site that can't be reached gets a proper message")
+    shot(e, "06_error")
+
+    # a real page saved from the web
+    address(e, "https://pypi.org/project/requests/")
+    e.run(10)
+    t = text(e)
+    check("requests" in t and "Can't open" not in t, "a real web page (PyPI) loads")
+    shot(e, "07_pypi")
+    for _ in range(6):
+        e.drag(20, 16, 20, 3)
+    e.run(0.5)
+    shot(e, "08_pypi_scrolled")
+
+    address(e, "https://github.com/MADDXSTUDIOS/phoenix-os")
+    e.run(10)
+    check("Phoenix-OS" in text(e) or "Sign in" in text(e), "a big real page (GitHub) loads")
+    shot(e, "08b_github")
+
+    # searching
+    address(e, "minecraft redstone")
+    check(any(u.startswith("https://lite.duckduckgo.com/lite/?q=minecraft") for u in fetched),
+          "typing words searches DuckDuckGo")
+
+    # the home page again from the menu
+    e.click(e.w - 1, 2, settle=0.3)
+    shot(e, "09_menu")
+    pos = e.find("Home")
+    e.click(pos[0] + 1, pos[1], settle=0.3)
+    e.run(2)
+    check("Try these" in text(e), "Menu > Home")
+
+    print("all %d checks passed" % tp.passed)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
