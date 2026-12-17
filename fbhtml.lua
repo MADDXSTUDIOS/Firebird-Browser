@@ -605,7 +605,7 @@ function M.layout(toks, width, o)
         return cs, el
     end
 
-    local page = { lines = {}, links = {}, anchors = {}, bg = BG }
+    local page = { lines = {}, links = {}, anchors = {}, bg = BG, forms = {}, inputs = {} }
     local lines = page.lines
     local base = o.base or ""
     local cur, x = {}, 0         -- the line being built, and how wide it is so far
@@ -614,6 +614,12 @@ function M.layout(toks, width, o)
     local base0 = { fg = TEXT, bg = BG, indent = 0, right = 0 }
     local stack = { base0 }
     local st = base0
+    -- a form field: drawn as a box that the browser fills in (link = -its number)
+    local function field(f)
+        f.form = st.form
+        page.inputs[#page.inputs + 1] = f
+        return -#page.inputs
+    end
     local title
     local mark                   -- a list item's bullet, put down with its first words
     local prefix = 0             -- how much of the line is indent (for centring)
@@ -700,7 +706,9 @@ function M.layout(toks, width, o)
         if need == 1 and x > prefix then
             local last = cur[#cur]
             -- the space takes the background of the text either side only when both match
-            put(" ", s.fg, (last and last[3] == s.bg) and s.bg or st.bg, (last and last[4] == s.link) and s.link or nil)
+            -- the space takes the background and link of the text either side only when both match
+            local same = last and last[3] == s.bg and last[4] == s.link
+            put(" ", s.fg, same and s.bg or st.bg, same and s.link or nil)
         end
         space = false
         if s.upper then w = w:upper() end
@@ -823,11 +831,12 @@ function M.layout(toks, width, o)
         if tick and count % 400 == 0 then tick(count / #toks) end
         local kind, tag = tok[1], tok[2]
         if kind == "text" then
-            if st.title then title = (title or "") .. tok[2]
+            if st.optRef then st.optRef.text = st.optRef.text .. tok[2]
+            elseif st.title then title = (title or "") .. tok[2]
             elseif tok.raw and st.tag == "style" then -- style sheet text: not shown
             elseif st.textarea then
-                local v = trim(tok[2])
-                textRun(" " .. (v ~= "" and v:sub(1, 30) or "          ") .. " ", { fg = TEXT, bg = BOX, skip = st.skip })
+                local f = page.inputs[-st.textarea]
+                if f then f.value = (tok[2]:gsub("^\r?\n", "")) end
             else textRun(tok[2], st) end
         elseif kind == "open" then
             local attrs = tok[3]
@@ -861,6 +870,13 @@ function M.layout(toks, width, o)
 
             local s = tok[4] and st or push(tag)
             if not tok[4] then s.el, s.isBlock = el, isBlock end
+            if tag == "option" and st.selectField then
+                local f = page.inputs[-st.selectField]
+                local opt = { value = attrs.value, text = "" }
+                f.options[#f.options + 1] = opt
+                if attrs.selected then f.pick = #f.options end
+                s.optRef = opt
+            end
             if tag == "title" and not title then s.title = true end
             if not st.skip then
                 local ls = cs["list-style-type"] or cs["list-style"]
@@ -879,6 +895,9 @@ function M.layout(toks, width, o)
                 elseif isBlock then
                     local sp = SPACED[tag]
                     if sp == true or (sp == "top" and listDepth == 0) then blank() else breakLine() end
+                    local al = (attrs.align or ""):lower()
+                    if tag == "center" or al == "center" then s.align = "center"
+                    elseif al == "right" then s.align = "right" end
                     if tag == "h1" or tag == "h2" then s.fg = H1
                     elseif tag:match("^h[3-6]$") then s.fg = H3
                     elseif tag == "pre" then s.pre, s.bg = true, BOX
@@ -903,7 +922,16 @@ function M.layout(toks, width, o)
                             s.indent = st.indent + #m
                         end
                     elseif tag == "dd" then s.indent = st.indent + 2
-                    elseif tag == "textarea" then s.textarea = true
+                    elseif tag == "textarea" then
+                        s.textarea = field({ type = "textarea", name = attrs.name, value = "" })
+                        word((" "):rep(math.min(30, lineW() - st.indent - 2)), { fg = TEXT, bg = BOX, link = s.textarea })
+                        space = true
+                    elseif tag == "form" then
+                        page.forms[#page.forms + 1] = {
+                            action = M.resolve(base, attrs.action or ""),
+                            method = (attrs.method or "get"):lower(),
+                        }
+                        s.form = #page.forms
                     elseif tag == "option" then s.skip = true
                     elseif tag == "tr" then s.cells = 0
                     end
@@ -935,23 +963,32 @@ function M.layout(toks, width, o)
                 elseif tag == "input" then
                     local ty = (attrs.type or ""):lower()
                     local v = attrs.value or ""
+                    local f = { type = ty, name = attrs.name, value = v, checked = attrs.checked ~= nil,
+                        placeholder = attrs.placeholder }
                     if ty == "hidden" then
+                        field(f)
                     elseif ty == "submit" or ty == "button" or ty == "reset" or ty == "image" then
-                        textRun(" " .. trim(v ~= "" and v or (ty == "reset" and "Reset" or "Submit")) .. " ", { fg = TEXT, bg = BOX })
+                        local label = trim(v ~= "" and v or attrs.alt or (ty == "reset" and "Reset" or "Submit"))
+                        if ty == "image" then f.type = "submit" end
+                        word(" " .. label .. " ", { fg = TEXT, bg = BOX, link = field(f) })
                         space = true
-                    elseif ty == "checkbox" then textRun(attrs.checked and "[x]" or "[ ]", { fg = TEXT, bg = BOX }) space = true
-                    elseif ty == "radio" then textRun(attrs.checked and "(o)" or "( )", { fg = TEXT, bg = BOX }) space = true
+                    elseif ty == "checkbox" or ty == "radio" then
+                        word(ty == "radio" and "( )" or "[ ]", { fg = TEXT, bg = BOX, link = field(f) })
+                        space = true
                     elseif INPUT_TEXT[ty] then
-                        local shown = v ~= "" and v or (attrs.placeholder or "")
-                        shown = shown:sub(1, 20)
-                        word(" " .. shown .. (" "):rep(math.max(1, 14 - #shown)), { fg = v ~= "" and TEXT or DIM, bg = BOX })
+                        if f.type == "" then f.type = "text" end
+                        local size = math.max(12, math.min(28, tonumber(attrs.size or "") or 20))
+                        word((" "):rep(math.min(size, lineW() - st.indent - 2)), { fg = TEXT, bg = BOX, link = field(f) })
                         space = true
                     end
                 elseif tag == "button" then
+                    local ty = (attrs.type or "submit"):lower()
                     s.bg, s.fg = BOX, TEXT
+                    s.link = field({ type = ty == "submit" and "submit" or "button", name = attrs.name, value = attrs.value or "" })
                 elseif tag == "select" then
                     s.skip = true
-                    textRun(" \31 ", { fg = TEXT, bg = BOX })
+                    s.selectField = field({ type = "select", name = attrs.name, options = {}, pick = 1 })
+                    word((" "):rep(14), { fg = TEXT, bg = BOX, link = s.selectField })
                     space = true
                 elseif tag == "code" or tag == "kbd" or tag == "samp" or tag == "tt" then
                     if not st.pre then s.bg = BOX end

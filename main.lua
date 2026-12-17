@@ -4,7 +4,7 @@
 local ui = require("ui")
 local html = require("fbhtml")
 
-local VERSION = "0.1.0"
+local VERSION = "0.2.0"
 local UA = "Firebird/" .. VERSION .. " (Phoenix OS; CC:Tweaked)"
 local HOME = "firebird:home"
 local SEARCH = "https://lite.duckduckgo.com/lite/?q="
@@ -33,8 +33,11 @@ for i = 0, 15 do
     palette[c] = math.floor(r * 255 + 0.5) * 65536 + math.floor(g * 255 + 0.5) * 256 + math.floor(b * 255 + 0.5)
 end
 local press            -- where a finger or the mouse went down on the page
+local editing          -- the form field being typed into (its number), or nil
+local editPos          -- where its cursor is on screen
 
 local addr, pageBox, backBtn, fwdBtn, reloadBtn, menuBtn
+local submit, useField
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -121,7 +124,10 @@ local function pad(p)
 end
 
 local function finish(p, url, keepTop)
+    local post = loading and loading.post
     page = pad(p)
+    page.post = post
+    editing, editPos = nil, nil
     page.url = url
     visited[url] = true
     if hist[at] then hist[at].url = url end
@@ -259,7 +265,7 @@ local function go(url, o)
         if hist[at] then hist[at].top = top end
         for i = #hist, at + 1, -1 do hist[i] = nil end
         at = at + 1
-        hist[at] = { url = url }
+        hist[at] = { url = url, post = o.post }
     end
     work = nil
     if page and page.refreshTimer then os.cancelTimer(page.refreshTimer) end
@@ -284,15 +290,73 @@ local function go(url, o)
             "CC: Tweaked's http setting has to be on for Firebird to visit websites."), url)
         return
     end
-    loading = { url = url, phase = "download", progress = 0, top = o.top }
+    loading = { url = url, phase = "download", progress = 0, top = o.top, post = o.post }
     status = "Connecting to " .. host(url) .. "..."
-    local ok, err = http.request({ url = url, binary = true, headers = {
+    local headers = {
         ["User-Agent"] = UA,
         ["Accept"] = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
-    } })
+    }
+    if o.post then headers["Content-Type"] = "application/x-www-form-urlencoded" end
+    local ok, err = http.request({ url = url, binary = true, headers = headers,
+        method = o.post and "POST" or nil, body = o.post })
     if ok == false then
         local why, hint = explain(err)
         build(errorPage(url, why, hint), url)
+    end
+end
+
+-- Send a form: its fields as name=value pairs, by address (get) or posted.
+submit = function(from)
+    if not page then return end
+    local fi = from.form
+    local f = fi and page.forms[fi]
+    if not f then return end
+    local parts = {}
+    local function add(name, value)
+        parts[#parts + 1] = textutils.urlEncode(name) .. "=" .. textutils.urlEncode(value or "")
+    end
+    for _, fld in ipairs(page.inputs) do
+        if fld.form == fi and fld.name and fld.name ~= "" then
+            local t = fld.type
+            if t == "submit" or t == "button" or t == "reset" then
+                if fld == from and t == "submit" then add(fld.name, fld.value) end
+            elseif t == "checkbox" or t == "radio" then
+                if fld.checked then add(fld.name, fld.value ~= "" and fld.value or "on") end
+            elseif t == "select" then
+                local o = fld.options[fld.pick or 1]
+                if o then add(fld.name, o.value or (o.text:gsub("^%s+", ""):gsub("%s+$", ""))) end
+            else
+                add(fld.name, fld.value)
+            end
+        end
+    end
+    local qs = table.concat(parts, "&")
+    editing, editPos = nil, nil
+    if f.method == "post" then
+        go(f.action, { post = qs })
+    else
+        go(f.action:gsub("[?#].*$", "") .. "?" .. qs)
+    end
+end
+
+-- A tap on a form field.
+useField = function(i)
+    local f = page.inputs[i]
+    if not f then return end
+    local t = f.type
+    if t == "checkbox" then f.checked = not f.checked
+    elseif t == "radio" then
+        for _, o in ipairs(page.inputs) do
+            if o.type == "radio" and o.form == f.form and o.name == f.name then o.checked = false end
+        end
+        f.checked = true
+    elseif t == "select" then
+        f.pick = ((f.pick or 1) % math.max(1, #f.options)) + 1
+    elseif t == "submit" then submit(f)
+    elseif t == "button" or t == "reset" then
+    else
+        editing = i
+        form:setFocus(pageBox)
     end
 end
 
@@ -300,14 +364,14 @@ local function back()
     if at > 1 then
         if hist[at] then hist[at].top = top end
         at = at - 1
-        go(hist[at].url, { history = true, top = hist[at].top })
+        go(hist[at].url, { history = true, top = hist[at].top, post = hist[at].post })
     end
 end
 local function forward()
     if at < #hist then
         if hist[at] then hist[at].top = top end
         at = at + 1
-        go(hist[at].url, { history = true, top = hist[at].top })
+        go(hist[at].url, { history = true, top = hist[at].top, post = hist[at].post })
     end
 end
 local function reload()
@@ -318,10 +382,31 @@ local function reload()
         if page then addr:set(page.url and not page.url:match("^firebird:") and page.url or "") end
         return
     end
-    if page and page.url then go(page.url, { history = true, reload = true, top = top }) end
+    if page and page.url then go(page.url, { history = true, reload = true, top = top, post = page.post }) end
 end
 
 ------------------------------------------------------------------ the page on screen
+-- A form field's box, as it is now (fields are filled in here, not in the page engine).
+local function fieldText(f, width, isEditing)
+    local t = f.type
+    if t == "checkbox" then return f.checked and "[x]" or "[ ]" end
+    if t == "radio" then return f.checked and "(o)" or "( )" end
+    if t == "select" then
+        local o = f.options and f.options[f.pick or 1]
+        local label = o and (o.text:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")) or ""
+        return (" " .. label):sub(1, width - 2) .. (" "):rep(math.max(0, width - 2 - #label - 1)) .. "\31 "
+    end
+    if t == "submit" or t == "button" or t == "reset" then return nil end -- drawn as it came
+    local v = f.value or ""
+    if t == "password" then v = ("*"):rep(#v) end
+    if v == "" and not isEditing and f.placeholder then
+        return (" " .. f.placeholder):sub(1, width) .. (" "):rep(math.max(0, width - #f.placeholder - 1)), true
+    end
+    local room = width - 2
+    if #v > room then v = v:sub(-room) end
+    return " " .. v .. (" "):rep(width - 1 - #v)
+end
+
 local function linkAt(x, y)
     if not page then return end
     local line = page.lines[top + y - pageBox.y]
@@ -356,9 +441,20 @@ pageBox = {
             if line then
                 local used = 0
                 for _, s in ipairs(line) do
-                    local txt = s[1]:sub(1, textW - 1 - used)
-                    if #txt == 0 then break end
+                    local seg = s[1]
                     local fg = s[2]
+                    local f = s[4] and s[4] < 0 and page.inputs[-s[4]]
+                    if f then
+                        local shown, hint = fieldText(f, #seg, editing == -s[4])
+                        if shown then seg = shown end
+                        if hint then fg = colors.gray end
+                        if editing == -s[4] then
+                            local v = f.value or ""
+                            editPos = { self.x + 1 + used + math.min(#v, #seg - 2) + 1, self.y + r - 1 }
+                        end
+                    end
+                    local txt = seg:sub(1, textW - 1 - used)
+                    if #txt == 0 then break end
                     if s[4] and visited[page.links[s[4]]] and fg == colors.blue and s[3] ~= colors.purple then fg = colors.purple end
                     tt.setTextColour(fg)
                     tt.setBackgroundColour(s[3])
@@ -394,7 +490,24 @@ pageBox = {
         press = { x = x, y = y, top = top, btn = btn }
     end,
     scroll = function(_, dir) scrollTo(top + dir * 3) end,
+    cursor = function()
+        if editing and editPos then return editPos[1], editPos[2] end
+    end,
+    char = function(_, ch)
+        local f = editing and page and page.inputs[editing]
+        if f then f.value = (f.value or "") .. ch end
+    end,
     key = function(_, k)
+        local f = editing and page and page.inputs[editing]
+        if f then
+            if k == keys.backspace then f.value = (f.value or ""):sub(1, -2) return true end
+            if k == keys.enter then
+                if f.type == "textarea" then f.value = (f.value or "") .. "\n" else submit(f) end
+                return true
+            end
+            if k == keys.tab then editing = nil return true end
+            return true
+        end
         local ph = pageHeight()
         if k == keys.up then scrollTo(top - 1)
         elseif k == keys.down then scrollTo(top + 1)
@@ -489,7 +602,12 @@ local function relayout()
         -- lay the page out again for the new width, keeping roughly the same place
         local frac = (top - 1) / math.max(1, #page.lines)
         local p = html.layout(page.toks, W - 2, { base = page.url, sheets = page.sheets, palette = palette })
-        p.toks, p.url, p.sheets = page.toks, page.url, page.sheets
+        p.toks, p.url, p.sheets, p.post = page.toks, page.url, page.sheets, page.post
+        -- keep what's been typed into the page's boxes
+        for i, f in ipairs(page.inputs or {}) do
+            local n = p.inputs[i]
+            if n then n.value, n.checked, n.pick = f.value, f.checked, f.pick end
+        end
         page = pad(p)
         scrollTo(math.floor(frac * #page.lines) + 1)
     else
@@ -552,7 +670,10 @@ local function onEvent(ev, a, b, c, d)
         press = nil
         if not p.moved and not p.bar and p.btn == 1 then
             local link = linkAt(b, c)
-            if link and page.links[link] then go(page.links[link]) end
+            editing, editPos = nil, nil
+            if link and link < 0 then
+                useField(-link)
+            elseif link and page.links[link] then go(page.links[link]) end
         end
     end
 end
