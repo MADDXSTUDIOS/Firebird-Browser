@@ -4,9 +4,10 @@
 local ui = require("ui")
 local html = require("fbhtml")
 
-local VERSION = "0.3.1"
+local VERSION = "0.3.2"
 local UA = "Firebird/" .. VERSION .. " (Phoenix OS; CC:Tweaked)"
 local HOME = "http://frogfind.com/" -- the start page (Firebird's own is firebird:home)
+local HELP = "https://phoenixsoftwaremx.github.io/firebird/help.html" -- Menu > Help
 local SEARCH = "https://lite.duckduckgo.com/lite/?q="
 
 local t = term.current()
@@ -764,6 +765,32 @@ function suggestBox:click(_, _, y)
     if it then form:setFocus(pageBox) go(it.url) end
 end
 
+-- Print the page (on Phoenix OS): laid out again at a printed page's width, with
+-- no colours, since a printer prints in one colour.
+local function printPage()
+    if not (page and page.toks) then return end
+    local ok, printing = pcall(require, "printing")
+    if not ok or not (phoenix and phoenix.printing) then
+        ui.message(t, "Print", "Printing needs Phoenix OS 0.4.5 or newer.")
+        return
+    end
+    local laid = html.layout(page.toks, printing.WIDTH, { base = page.url, sheets = {} })
+    local lines = {}
+    for _, line in ipairs(laid.lines) do
+        local text = ""
+        for _, seg in ipairs(line) do text = text .. seg[1] end
+        lines[#lines + 1] = (text:gsub("%s+$", "")):sub(1, printing.WIDTH)
+    end
+    while #lines > 0 and lines[1] == "" do table.remove(lines, 1) end
+    local pages = {}
+    for i = 1, math.max(1, #lines), printing.HEIGHT do
+        local pg = {}
+        for j = i, math.min(i + printing.HEIGHT - 1, #lines) do pg[#pg + 1] = lines[j] end
+        pages[#pages + 1] = pg
+    end
+    printing.dialog(t, page.title or host(page.url), pages)
+end
+
 ------------------------------------------------------------------ layout
 local function menu()
     local items = {
@@ -784,7 +811,9 @@ local function menu()
         { "-" },
         { "Bookmarks", function() go("firebird:bookmarks") end },
         { "History", function() go("firebird:history") end },
+        { "Print page...", printPage },
         { "-" },
+        { "Help", function() go(HELP) end },
         { "About Firebird", function()
             ui.message(t, "About Firebird", "Firebird " .. VERSION .. "\nA web browser for Phoenix OS.\n\n\169 Phoenix Software")
         end },

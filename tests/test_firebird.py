@@ -61,7 +61,7 @@ def main():
         shutil.copy2(os.path.join(REPO, f), app)
     tp.GROUPED["Firebird"] = "Programs"
 
-    e = Emu(tp.LUA, root, http_map=http_map, http_delay=0.3)
+    e = Emu(tp.LUA, root, http_map=http_map, http_delay=0.3, printers={"top": {"paper": 64, "ink": 64, "out": 13}})
     e.boot()
     e.run(2)
     e.type("aaron"); e.key("enter"); e.type("pw"); e.key("enter"); e.type("pw"); e.key("enter", settle=1)
@@ -216,6 +216,22 @@ def main():
     e.click(pos[0] + 1, pos[1], settle=0.3)
     e.run(2)
     check("FrogFind!" in text(e), "Menu > Home goes to FrogFind")
+
+    # Menu > Print page: the page laid out again at a printed page's width
+    e.click(e.w - 1, 2, settle=0.3)
+    rows = e.screen()
+    y = next(i for i, r in enumerate(rows) if "Print page" in r)
+    e.click(rows[y].find("Print page") + 2, y + 1, settle=0.5)
+    check("Print:" in text(e) and "Printer (top)" in text(e), "Menu > Print page opens the Print box")
+    shot(e, "09b_print")
+    e.key("enter", settle=0.3)
+    e.run(3)
+    pages = e.printed("top")
+    check(len(pages) >= 1 and "FrogFind" in pages[0][1] and all(len(l) <= 25 for _t, x in pages for l in x.split("\n")),
+          "and the page comes out of the printer, fitted to the paper")
+    p = e.find(" OK ")
+    if p:
+        e.click(p[0] + 1, p[1], settle=0.2)
 
     # tabs: the tab button (the count, by the menu) has New tab
     rows = e.screen()
